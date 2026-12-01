@@ -141,6 +141,7 @@ class GroqLLM:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.api_key}",
+                "User-Agent": "hybrid-rag-system/1.0", 
             },
             method="POST",
         )
