@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
     # LLM Backend — "groq" (default) or "ollama" (fallback)
-    LLM_BACKEND: Literal["groq", "ollama", "huggingface"] = "huggingface"
+    LLM_BACKEND: Literal["groq", "ollama", "huggingface", "mistral"] = "mistral"
 
     # Groq
     GROQ_API_KEY: str = ""
@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     HF_MODEL: str = "HuggingFaceH4/zephyr-7b-beta"
     HF_MAX_TOKENS: int = 512
     HF_TEMPERATURE: float = 0.1
+
+    # Mistral
+    MISTRAL_API_KEY: str = ""
+    MISTRAL_MODEL: str = "mistral-small-latest"
+    MISTRAL_API_URL: str = "https://api.mistral.ai/v1/chat/completions"
+    MISTRAL_MAX_TOKENS: int = 512
+    MISTRAL_TEMPERATURE: float = 0.1
 
     # Retrieval
     RETRIEVER_TOP_K: int = 15

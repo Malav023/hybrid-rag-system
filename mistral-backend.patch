@@ -1,0 +1,214 @@
+diff --git a/config/settings.py b/config/settings.py
+index 3b0f3c1..dbae976 100644
+--- a/config/settings.py
++++ b/config/settings.py
+@@ -18,7 +18,7 @@ class Settings(BaseSettings):
+     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+ 
+     # LLM Backend — "groq" (default) or "ollama" (fallback)
+-    LLM_BACKEND: Literal["groq", "ollama", "huggingface"] = "huggingface"
++    LLM_BACKEND: Literal["groq", "ollama", "huggingface", "mistral"] = "mistral"
+ 
+     # Groq
+     GROQ_API_KEY: str = ""
+@@ -40,6 +40,13 @@ class Settings(BaseSettings):
+     HF_MAX_TOKENS: int = 512
+     HF_TEMPERATURE: float = 0.1
+ 
++    # Mistral
++    MISTRAL_API_KEY: str = ""
++    MISTRAL_MODEL: str = "mistral-small-latest"
++    MISTRAL_API_URL: str = "https://api.mistral.ai/v1/chat/completions"
++    MISTRAL_MAX_TOKENS: int = 512
++    MISTRAL_TEMPERATURE: float = 0.1
++
+     # Retrieval
+     RETRIEVER_TOP_K: int = 15
+     RERANKER_TOP_K: int = 5
+diff --git a/llm/__init__.py b/llm/__init__.py
+index 5325e07..48fef48 100644
+--- a/llm/__init__.py
++++ b/llm/__init__.py
+@@ -1,6 +1,7 @@
+ from .groq_llm import GroqLLM
+ from .local_llm import OllamaLLM
+ from .hf_llm import HuggingFaceLLM
++from .mistral_llm import MistralLLM
+ from .builder import RAGPipeline
+ 
+-__all__ = ["GroqLLM", "OllamaLLM", "HuggingFaceLLM", "RAGPipeline"]
+\ No newline at end of file
++__all__ = ["GroqLLM", "OllamaLLM", "HuggingFaceLLM", "MistralLLM", "RAGPipeline"]
+\ No newline at end of file
+diff --git a/llm/builder.py b/llm/builder.py
+index a361636..8450e51 100644
+--- a/llm/builder.py
++++ b/llm/builder.py
+@@ -11,6 +11,18 @@ logger = logging.getLogger(__name__)
+ def _build_llm():
+     backend = settings.LLM_BACKEND.lower()
+ 
++    if backend == "mistral":
++        if not settings.MISTRAL_API_KEY:
++            logger.warning(
++                "LLM_BACKEND=mistral but MISTRAL_API_KEY is not set. "
++                "Falling back to Ollama."
++            )
++            backend = "ollama"
++        else:
++            from llm.mistral_llm import MistralLLM
++            logger.info("LLM backend: Mistral")
++            return MistralLLM()
++
+     if backend == "huggingface":
+         if not settings.HF_TOKEN:
+             logger.warning(
+@@ -42,7 +54,7 @@ def _build_llm():
+ 
+     raise ValueError(
+         f"Unknown LLM_BACKEND='{settings.LLM_BACKEND}'. "
+-        f"Must be 'groq', 'ollama', or 'huggingface'."
++        f"Must be 'mistral', 'groq', 'ollama', or 'huggingface'."
+     )
+ 
+ 
+diff --git a/llm/mistral_llm.py b/llm/mistral_llm.py
+new file mode 100644
+index 0000000..73fffa9
+--- /dev/null
++++ b/llm/mistral_llm.py
+@@ -0,0 +1,122 @@
++"""
++Mistral La Plateforme client (OpenAI-compatible chat completions).
++Stdlib urllib only, same public interface as GroqLLM / OllamaLLM.
++"""
++
++import json
++import logging
++import urllib.error
++import urllib.request
++from typing import Any, Dict, List, Optional
++
++from llm.prompt import build_messages
++from config.settings import settings
++
++logger = logging.getLogger(__name__)
++
++
++class MistralLLM:
++    def __init__(self):
++        if not settings.MISTRAL_API_KEY:
++            raise ValueError(
++                "MISTRAL_API_KEY is not set. Add it to .env or as a secret in your HF Space."
++            )
++        self.api_key = settings.MISTRAL_API_KEY
++        self.model = settings.MISTRAL_MODEL
++        self.url = settings.MISTRAL_API_URL
++        self.max_tokens = settings.MISTRAL_MAX_TOKENS
++        self.temperature = settings.MISTRAL_TEMPERATURE
++        logger.info(f"MistralLLM ready — model: {self.model}")
++
++    def answer(
++        self,
++        query: str,
++        chunks: List[Dict[str, Any]],
++        model_override: Optional[str] = None,
++    ) -> Dict[str, Any]:
++        model = model_override or self.model
++        if not chunks:
++            return self._not_in_context(model, chunks)
++
++        payload = {
++            "model": model,
++            "messages": build_messages(query, chunks),
++            "max_tokens": self.max_tokens,
++            "temperature": self.temperature,
++            "stream": False,
++        }
++        logger.info(f"Sending query to Mistral [{model}] — {len(chunks)} chunks")
++
++        try:
++            raw_answer = self._post(payload).strip()
++        except urllib.error.HTTPError as exc:
++            body = exc.read().decode("utf-8", errors="replace")
++            logger.error(f"Mistral HTTP {exc.code}: {body}")
++            if exc.code == 401:
++                raise ConnectionError("Mistral API key is invalid or expired.") from exc
++            if exc.code == 429:
++                raise ConnectionError("Mistral rate limit exceeded. Retry shortly.") from exc
++            raise ConnectionError(f"Mistral API error {exc.code}: {body}") from exc
++        except urllib.error.URLError as exc:
++            logger.error(f"Mistral connection failed: {exc}")
++            raise ConnectionError(f"Cannot reach Mistral API: {exc}") from exc
++
++        for prefix in ("Answer:", "ANSWER:", "answer:"):
++            if raw_answer.startswith(prefix):
++                raw_answer = raw_answer[len(prefix):].strip()
++                break
++
++        grounded = raw_answer != "NOT_IN_CONTEXT"
++        return {
++            "answer":      raw_answer,
++            "sources":     self._extract_sources(chunks) if grounded else [],
++            "model":       model,
++            "chunks_used": len(chunks),
++            "grounded":    grounded,
++        }
++
++    def health_check(self) -> bool:
++        """GET /v1/models — validates key + connectivity without spending tokens."""
++        try:
++            base = self.url.rsplit("/chat/completions", 1)[0]
++            req = urllib.request.Request(
++                f"{base}/models",
++                headers={"Authorization": f"Bearer {self.api_key}"},
++            )
++            with urllib.request.urlopen(req, timeout=10) as resp:
++                return resp.status == 200
++        except Exception as exc:
++            logger.error(f"Mistral health check failed: {exc}")
++            return False
++
++    def _post(self, payload: Dict[str, Any]) -> str:
++        req = urllib.request.Request(
++            self.url,
++            data=json.dumps(payload).encode("utf-8"),
++            headers={
++                "Content-Type": "application/json",
++                "Accept": "application/json",
++                "Authorization": f"Bearer {self.api_key}",
++            },
++            method="POST",
++        )
++        with urllib.request.urlopen(req, timeout=60) as resp:
++            data = json.loads(resp.read().decode("utf-8"))
++        return data["choices"][0]["message"]["content"]
++
++    def _extract_sources(self, chunks: List[Dict[str, Any]]) -> List[str]:
++        if not chunks:
++            return []
++        top = chunks[0].get("rerank_score", 0.0)
++        seen, sources = set(), []
++        for c in chunks:
++            if top - c.get("rerank_score", 0.0) <= 2.0:
++                src = c.get("metadata", {}).get("source_file", "unknown")
++                if src not in seen:
++                    seen.add(src)
++                    sources.append(src)
++        return sources
++
++    def _not_in_context(self, model: str, chunks: List[Dict[str, Any]]) -> Dict[str, Any]:
++        return {"answer": "NOT_IN_CONTEXT", "sources": [], "model": model,
++                "chunks_used": len(chunks), "grounded": False}
+diff --git a/requirements.txt b/requirements.txt
+index 7e485c3..4881993 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -27,4 +27,4 @@ langfuse==2.0.1
+ lxml==5.2.0
+ pydantic-settings==2.3.0
+ python-dotenv==1.0.0
+-huggingface_hub>=0.23.0
+\ No newline at end of file
++huggingface_hub>=0.23.0,<1.0
+\ No newline at end of file

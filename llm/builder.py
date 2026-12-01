@@ -11,6 +11,18 @@ logger = logging.getLogger(__name__)
 def _build_llm():
     backend = settings.LLM_BACKEND.lower()
 
+    if backend == "mistral":
+        if not settings.MISTRAL_API_KEY:
+            logger.warning(
+                "LLM_BACKEND=mistral but MISTRAL_API_KEY is not set. "
+                "Falling back to Ollama."
+            )
+            backend = "ollama"
+        else:
+            from llm.mistral_llm import MistralLLM
+            logger.info("LLM backend: Mistral")
+            return MistralLLM()
+
     if backend == "huggingface":
         if not settings.HF_TOKEN:
             logger.warning(
@@ -42,7 +54,7 @@ def _build_llm():
 
     raise ValueError(
         f"Unknown LLM_BACKEND='{settings.LLM_BACKEND}'. "
-        f"Must be 'groq', 'ollama', or 'huggingface'."
+        f"Must be 'mistral', 'groq', 'ollama', or 'huggingface'."
     )
 
 
